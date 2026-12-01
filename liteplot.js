@@ -19,6 +19,7 @@
   const LEGEND_ROW = 19;
   const LEGEND_GAP = 5;
   const LEGEND_TOP_GAP = 9;
+  const LEGEND_CLEAR = 8;
   const LEGEND_PAD_W = 5;
   const PAPER_PAD = 12;
   const CB_TITLE_GAP = 4;
@@ -1773,6 +1774,7 @@
       max: b.uf,
     })) : []));
     st.byId = byId;
+    fl._byId = byId;
     return fl;
   }
 
@@ -1814,6 +1816,23 @@
     });
     items.sort((a, b) => a.legendrank - b.legendrank || a.index - b.index);
     return items;
+  }
+
+  function xAxisFloor(fl, left, right) {
+    if (!fl._byId) return -Infinity;
+    const st = { byId: fl._byId };
+    let floor = -Infinity;
+    for (const ax of fl._axes) {
+      if (ax._letter !== "x" || !ax.visible) continue;
+      if (ax._offset + ax._length < left || ax._offset > right) continue;
+      for (const b of xLabelBoxes(ax, fl, st)) {
+        if (b.maxX < left || b.minX > right) continue;
+        if (b.maxY > floor) floor = b.maxY;
+      }
+      const tp = axisTitlePos(ax, fl, st);
+      if (tp && isFinite(tp.bottom) && tp.bottom > floor) floor = tp.bottom;
+    }
+    return floor;
   }
 
   function legendGeom(fl) {
@@ -1875,7 +1894,11 @@
     const px = size.l + lx * size.w;
     const py = size.t + (1 - ly) * size.h;
     const left = xanchor === "left" ? px : xanchor === "right" ? px - width : px - width / 2;
-    const top = yanchor === "top" ? py : yanchor === "bottom" ? py - height : py - height / 2;
+    let top = yanchor === "top" ? py : yanchor === "bottom" ? py - height : py - height / 2;
+    if (ly < 0) {
+      const floor = xAxisFloor(fl, left, left + width);
+      if (isFinite(floor) && floor + LEGEND_CLEAR > top) top = floor + LEGEND_CLEAR;
+    }
     return {
       left: left, top: top, width: width, height: height, entries: entries,
       fs: fs, fam: fam, color: f.color, lx: lx, ly: ly, xanchor: xanchor, yanchor: yanchor,
