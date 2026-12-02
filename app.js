@@ -4524,12 +4524,24 @@ function detailFit(dpd, view) {
   return axisRange(dpd._fullLayout, "yaxis");
 }
 
-function stackYRange(fig, placed, base, view) {
+function traceColumn(tr) {
+  if (!tr) return null;
+  if (tr.meta && typeof tr.meta.col === "string" && tr.meta.col) return tr.meta.col;
+  const m = GRID_COL_RE.exec(traceTemplate(tr));
+  return m ? m[1] : null;
+}
+
+function stackYRange(fig, placed, base, view, col) {
   if (GRID_CIRCULAR_COLS.has(gridColumnName(fig))) return GRID_CIRCULAR_RANGE.slice();
+  const want = col ? String(col).toLowerCase() : null;
   let lo = Infinity;
   let hi = -Infinity;
   for (const tr of (fig && fig.data) || []) {
     if (!placed.has(tr.xaxis || "x") || isAlertTrace(tr)) continue;
+    if (want) {
+      const own = traceColumn(tr);
+      if (own && own.toLowerCase() !== want) continue;
+    }
     const y = decodeArray(tr.y) || (Array.isArray(tr.y) ? tr.y : null);
     if (!y) continue;
     const times = view ? traceTimes(tr) : null;
@@ -5024,13 +5036,13 @@ function buildGridFigure(fig, cells, fills, rowPx, selected, link, ranges, rank)
   }
 
   let yRange = null;
+  let detailYRange = null;
   if (stack) {
-    yRange = stackYRange(
-      fig,
-      placed,
-      link && link.yRange ? link.yRange : null,
-      spanMs(span)
-    );
+    const yBase = link && link.yRange ? link.yRange : null;
+    yRange = stackYRange(fig, placed, yBase, spanMs(span));
+    if (yBase) {
+      detailYRange = stackYRange(fig, placed, yBase, spanMs(span), gridColumnName(fig));
+    }
     if (yRange) {
       for (const cell of cells) {
         const ay = placed.has(cell.id) ? layout[cell.ykey] : null;
@@ -5049,6 +5061,7 @@ function buildGridFigure(fig, cells, fills, rowPx, selected, link, ranges, rank)
     data: data,
     layout: layout,
     yRange: yRange,
+    detailYRange: detailYRange,
     ids: stack ? new Set(placed.keys()) : null,
   };
 }
@@ -7413,12 +7426,11 @@ function buildOverlayFigure(fig, cells, rowPx, selected, link, ranges, rank, foc
     t: Math.max(((layout.margin || {}).t) || 0, legendPx),
   });
 
-  const yRange = stackYRange(
-    fig,
-    placed,
-    link && link.yRange ? link.yRange : null,
-    spanMs(range)
-  );
+  const yBase = link && link.yRange ? link.yRange : null;
+  const yRange = stackYRange(fig, placed, yBase, spanMs(range));
+  const detailYRange = yBase
+    ? stackYRange(fig, placed, yBase, spanMs(range), gridColumnName(fig))
+    : null;
   if (yRange) {
     ay.range = yRange.slice();
     ay.autorange = false;
@@ -7436,6 +7448,7 @@ function buildOverlayFigure(fig, cells, rowPx, selected, link, ranges, rank, foc
     data: data,
     layout: layout,
     yRange: yRange,
+    detailYRange: detailYRange,
     ids: new Set(placed.keys()),
   };
 }
@@ -7907,10 +7920,10 @@ function stationGrid(c, views, opts) {
     const base =
       dpd && !totals && sharedColumn(dpd) ? detailFit(dpd, view) : null;
     const now = srcNow();
-    const range = stackYRange(
-      totals ? cumulativeSource(now.fig) : now.fig, fitIds, base, view
-    );
+    const src = totals ? cumulativeSource(now.fig) : now.fig;
+    const range = stackYRange(src, fitIds, base, view);
     if (!range) return;
+    const own = base ? stackYRange(src, fitIds, base, view, gridCol) : null;
     const patch = {};
     let dirty = false;
     for (const k of Object.keys(pd.layout)) {
@@ -7923,11 +7936,11 @@ function stationGrid(c, views, opts) {
     }
     try {
       if (dirty) Plotly.relayout(pd, patch);
-      if (base && !sameRange(axisRange(dpd._fullLayout, "yaxis"), range)) {
+      if (own && !sameRange(axisRange(dpd._fullLayout, "yaxis"), own)) {
         wrap._wxYPushed = true;
         Plotly.relayout(dpd, {
           "yaxis.autorange": false,
-          "yaxis.range": range.slice(),
+          "yaxis.range": own.slice(),
         });
       }
     } catch (e) {
@@ -7953,7 +7966,7 @@ function stationGrid(c, views, opts) {
         ids.add(cell.id);
       }
     }
-    return ids.size ? stackYRange(now.fig, ids, base, view) : null;
+    return ids.size ? stackYRange(now.fig, ids, base, view, gridCol) : null;
   };
 
   let awaitTimer = 0;
@@ -8291,11 +8304,11 @@ function stationGrid(c, views, opts) {
       if (pd === selPd) selPd._wxWidth = selPd.clientWidth;
       fitIds = ids;
 
-      if (link && link.yRange && next.yRange) {
+      if (link && link.yRange && next.detailYRange) {
         const dpd = panelPlot(wrap._wxPanel);
         if (dpd) {
           wrap._wxYPushed = true;
-          pushRange(dpd, "yaxis", next.yRange);
+          pushRange(dpd, "yaxis", next.detailYRange);
         }
       } else if (wrap._wxCumulative) {
         releasePushed(panelPlot(wrap._wxPanel));
@@ -10268,7 +10281,7 @@ const HOVER_TIP_EDGE = 8;
 
 const HOVER_TIP_GRACE_MS = 90;
 
-const HOVER_ANCHOR_GAP = 10;
+const HOVER_ANCHOR_GAP = 16;
 
 const HOVER_RANK_DEFAULT = 1000;
 
@@ -10475,8 +10488,9 @@ function wireHoverTip(pd, build, hooks, opts) {
     const ax = box.left + anchor.x;
     const ay = box.top + anchor.y;
     const right = Math.min(vw - HOVER_TIP_EDGE, box.right);
-    let left = ax + HOVER_ANCHOR_GAP;
-    if (left + w > right) left = ax - HOVER_ANCHOR_GAP - w;
+    const px = pointer ? pointer.x : ax;
+    let left = Math.max(ax, px) + HOVER_ANCHOR_GAP;
+    if (left + w > right) left = Math.min(ax, px) - HOVER_ANCHOR_GAP - w;
     left = Math.max(HOVER_TIP_EDGE, left);
     const lo = Math.max(HOVER_TIP_EDGE, box.top);
     const hi = Math.min(vh - HOVER_TIP_EDGE, box.bottom) - h;
@@ -10582,7 +10596,7 @@ function wireHoverTip(pd, build, hooks, opts) {
   onPlotLeave(pd, leave);
   pd.addEventListener("mousemove", (e) => {
     pointer = { x: e.clientX, y: e.clientY };
-    if (!anchored) place();
+    place();
   });
 }
 

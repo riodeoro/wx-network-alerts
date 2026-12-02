@@ -196,6 +196,9 @@ const GATE_WAIT_MS = 4000;
 
 const FIT_PAD = 0.06;
 const FIT_FLAT = 0.5;
+const FIT_MIN_SPAN = {
+  Vbat: 5,
+};
 const SLIDER_PAD = 0.05;
 
 let _configPromise = null;
@@ -951,9 +954,20 @@ function fitRange(series, col, view, band, alerts) {
     extent(band.x, band.p10, band.x.length, view, box);
     extent(band.x, band.p90, band.x.length, view, box);
   }
-  const min = box.min;
-  const max = box.max;
+  let min = box.min;
+  let max = box.max;
   if (min > max) return null;
+  const floor = FIT_MIN_SPAN[col] || 0;
+  if (max - min < floor) {
+    const mid = (min + max) / 2;
+    const positive = min >= 0;
+    min = mid - floor / 2;
+    max = mid + floor / 2;
+    if (positive && min < 0) {
+      max -= min;
+      min = 0;
+    }
+  }
   const span = max - min;
   const pad = span > 0 ? span * FIT_PAD : Math.max(Math.abs(max) * FIT_PAD, FIT_FLAT);
   const low = min >= 0 && min - pad < 0 ? 0 : min - pad;
