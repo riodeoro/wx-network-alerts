@@ -801,7 +801,7 @@ function seriesTrace(series, col, alerts, opts) {
       if (arrows) {
         const a = angles[k];
         const known = a !== null;
-        seg.angle.push(known ? a : 0);
+        seg.angle.push(known ? (a + 180) % 360 : 0);
         seg.symbol.push(known ? ARROW_SYMBOL : ARROW_MISSING_SYMBOL);
         seg.size.push(known ? ARROW_SIZE : ARROW_MISSING_SIZE);
         seg.text.push(`<br>${dirLabel}: ${known ? a : "n/a"}`);

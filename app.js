@@ -4010,6 +4010,8 @@ function cloneLayout(layout) {
   return out;
 }
 
+const INSTALL_SWATCH_FALLBACK = "#474543";
+
 function isAlertTrace(tr) {
   if (!tr) return false;
   if (tr.meta && tr.meta.band_hover) return true;
@@ -10761,6 +10763,10 @@ function hoverSwatch(pt) {
       pointColor(fullMk.line && fullMk.line.color, pt.pointNumber);
     return fill ? { shape: "box", fill: fill, edge: edge || fill } : null;
   }
+  if (meta.install) {
+    const color = meta.install_color || INSTALL_SWATCH_FALLBACK;
+    return { shape: "line", fill: color, edge: color };
+  }
   if (meta.band_hover) {
     const fill = meta.band_fill || BAND_FILL_FALLBACK;
     return { shape: "box", fill: fill, edge: solid(fill) || meta.band_color || BAND_GLYPH_FALLBACK };
@@ -10961,13 +10967,33 @@ function alertsNear(pt) {
   return out;
 }
 
+function onePointPerTrace(points) {
+  const lead = points.find((pt) => pt && pt.data);
+  if (!lead) return points;
+  const at = stampMs(lead.x);
+  const dist = (pt) => {
+    const v = stampMs(pt.x);
+    return Number.isFinite(v) && Number.isFinite(at) ? Math.abs(v - at) : Infinity;
+  };
+  const key = (pt) =>
+    pt.data.name ? pt.data.name + "|" + (pt.data.yaxis || "y") : "#" + pt.curveNumber;
+  const best = new Map();
+  for (const pt of points) {
+    if (!pt || !pt.data || pt.hoverOnBox) continue;
+    const have = best.get(key(pt));
+    if (!have || dist(pt) < dist(have)) best.set(key(pt), pt);
+  }
+  return points.filter((pt) => !pt || !pt.data || pt.hoverOnBox || best.get(key(pt)) === pt);
+}
+
 function chartHoverAt(ev, pd) {
   const fl = pd && pd._fullLayout;
   const unified = !!(fl && /unified/.test(String(fl.hovermode || "")));
   const entries = [];
   const boxes = new Map();
   let first = null;
-  for (const pt of (ev && ev.points) || []) {
+  const points = unified ? onePointPerTrace((ev && ev.points) || []) : (ev && ev.points) || [];
+  for (const pt of points) {
     if (!pt || !pt.data) continue;
     if (!first) first = pt;
     if (pt.hoverOnBox) {
@@ -12889,6 +12915,7 @@ async function buildData(fc, hours) {
   stack._wxDataShow = (station) => {
     if (view && station) view.show(station);
   };
+  stack._wxDataPicked = () => (view ? view.picked() : null);
   box.appendChild(stack);
   let peeked = null;
   banner.addEventListener("pointerover", (ev) => {
@@ -14749,6 +14776,34 @@ function captureTabCarry(pane, fromId, tabId) {
   };
 }
 
+let _dataTabCarry = null;
+
+function stashDataTabCarry(pane, fromId) {
+  const carry = captureTabCarry(pane, fromId, fromId);
+  _dataTabCarry = carry && (carry.saved || carry.grid)
+    ? { fc: state.fc, hours: state.hours, carry: carry }
+    : null;
+}
+
+function takeDataTabCarry(pane, tabId) {
+  const stash = _dataTabCarry;
+  _dataTabCarry = null;
+  const host = pane && pane.querySelector(".wx-data-stack");
+  const picked = host && typeof host._wxDataPicked === "function" ? host._wxDataPicked() : null;
+  if (picked) {
+    return { saved: { station: picked, tab: tabId, pick: null, view: null }, grid: null, hasGrid: false };
+  }
+  if (!stash || stash.fc !== state.fc) return null;
+  const sameHours = stash.hours === state.hours;
+  const c = stash.carry;
+  const saved = c.saved
+    ? { station: c.saved.station, tab: tabId, pick: null, view: sameHours ? c.saved.view : null }
+    : null;
+  const grid = sameHours ? c.grid : null;
+  if (!saved && !grid) return null;
+  return { saved: saved, grid: grid, hasGrid: c.hasGrid };
+}
+
 function carriedStation() {
   if (!CARRY_TABS.has(state.activeTab)) return null;
   const pane = activePane();
@@ -14872,11 +14927,19 @@ function renderTab(tabId) {
 
   const forced = _carryOverride && _carryOverride.tab === tab.id ? _carryOverride : null;
   _carryOverride = null;
+  const fromId = current && current !== entry.pane && current.dataset.tab !== tab.id
+    ? current.dataset.tab
+    : null;
+  if (fromId && CARRY_TABS.has(fromId) && tab.id === DATA_TAB) stashDataTabCarry(current, fromId);
+  const viaData = !forced && fromId === DATA_TAB;
+  if (viaData && !CARRY_TABS.has(tab.id)) _dataTabCarry = null;
   const carry = forced
     ? { saved: forced.saved, grid: null, hasGrid: false }
-    : current && current !== entry.pane && current.dataset.tab !== tab.id
-      ? captureTabCarry(current, current.dataset.tab, tab.id)
-      : null;
+    : viaData && CARRY_TABS.has(tab.id)
+      ? takeDataTabCarry(current, tab.id)
+      : fromId
+        ? captureTabCarry(current, fromId, tab.id)
+        : null;
   const carryNow = !!carry && entry.ready;
   const carryLater =
     carry && !entry.ready && (carry.saved || carry.grid)

@@ -288,6 +288,242 @@ function normName(s) {
     .replace(/[^A-Z0-9]/g, "");
 }
 
+const INSTALLS_URL = `${R2_BASE}/station_models.json`;
+const INSTALL_SHAPE = "wx-install";
+const INSTALL_COLOR = "#474543";
+const INSTALLS_VERSION = 1;
+const INSTALL_LINE_WIDTH = 1.2;
+const INSTALL_MARK_OFFSET_MS = 12 * 3600 * 1000;
+const INSTALL_VALUE_REACH = 48;
+const INSTALL_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const INSTALL_POWER_COLS = ["Vbat", "Vslr", "Ibat"];
+const INSTALL_EQUIPMENT_COLS = {
+  "Temperature/RH Sensor": ["Temp", "Rh"],
+  "Wind Speed Sensor": ["Wspd", "Mx_Spd"],
+  "Wind Direction Sensor": ["Dir"],
+  "Wind Sensor": ["Wspd", "Mx_Spd", "Dir"],
+  "Rain Gauge": ["Rn_1"],
+  "Snow Sensor": ["SDepth"],
+  "Datalogger": INSTALL_POWER_COLS,
+  "Modem": INSTALL_POWER_COLS,
+};
+const SERVICE_COLOR = "#255a90";
+const WIND_COLS = ["Wspd", "Mx_Spd", "Dir"];
+const WIND_SENSORS = ["Wind Sensor", "Wind Speed Sensor", "Wind Direction Sensor"];
+const SERVICE_TYPES = {
+  calibration: { label: "Rain gauge calibrated", cols: ["Rn_1"] },
+  jewel_bearings: { label: "Jewel bearings replaced", cols: ["Rn_1"] },
+  rain_gauge_replaced: { label: "Rain gauge replaced", cols: ["Rn_1"], same: ["Rain Gauge"] },
+  rain_gauge: { label: "Rain gauge serviced", cols: ["Rn_1"], same: ["Rain Gauge"] },
+  rain_gauge_checked: { label: "Rain gauge checked", cols: ["Rn_1"], same: ["Rain Gauge"] },
+  temp_rh: { label: "Temp/RH sensor serviced", cols: ["Temp", "Rh"], same: ["Temperature/RH Sensor"] },
+  temp_rh_checked: { label: "Temp/RH sensor checked", cols: ["Temp", "Rh"], same: ["Temperature/RH Sensor"] },
+  wind: { label: "Wind sensor serviced", cols: WIND_COLS, same: WIND_SENSORS },
+  wind_checked: { label: "Wind sensor checked", cols: WIND_COLS, same: WIND_SENSORS },
+  wind_speed_checked: { label: "Wind speed sensor checked", cols: ["Wspd", "Mx_Spd"], same: ["Wind Speed Sensor", "Wind Sensor"] },
+  wind_direction_checked: { label: "Wind direction sensor checked", cols: ["Dir"], same: ["Wind Direction Sensor", "Wind Sensor"] },
+  snow_depth: { label: "Snow depth sensor serviced", cols: ["SDepth"], same: ["Snow Sensor"] },
+  pluvio: { label: "Pluvio serviced", cols: ["PrecipOP2", "Rn_1_OP2"] },
+  standpipe: { label: "Standpipe serviced", cols: ["PrecipPC2", "Rn_1_PC2"] },
+  datalogger: { label: "Datalogger or antenna serviced", cols: INSTALL_POWER_COLS, same: ["Datalogger"] },
+  datalogger_checked: { label: "Datalogger or antenna checked", cols: INSTALL_POWER_COLS, same: ["Datalogger"] },
+  antenna_sweep: { label: "Datalogger or antenna serviced", cols: INSTALL_POWER_COLS },
+  antenna_sweep_checked: { label: "Datalogger or antenna checked", cols: INSTALL_POWER_COLS },
+  modem: { label: "Modem serviced", cols: INSTALL_POWER_COLS, same: ["Modem"] },
+  modem_checked: { label: "Modem checked", cols: INSTALL_POWER_COLS, same: ["Modem"] },
+  battery: { label: "Battery replaced", cols: INSTALL_POWER_COLS },
+  battery_checked: { label: "Battery checked", cols: INSTALL_POWER_COLS },
+  d_cell_checked: { label: "D cell batteries checked", cols: INSTALL_POWER_COLS },
+  solar: { label: "Solar panel serviced", cols: INSTALL_POWER_COLS },
+  trileg: { label: "Tri-leg built", cols: ["Vbat", "Vslr"] },
+};
+
+let _installsByStation = null;
+let _servicesByStation = null;
+let _installsJob = null;
+
+function installMarkMs(date) {
+  const m = INSTALL_DATE_RE.exec(String(date || ""));
+  if (!m) return NaN;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3]) + INSTALL_MARK_OFFSET_MS;
+}
+
+function parseServices(payload) {
+  const map = new Map();
+  if (!payload || payload.v !== INSTALLS_VERSION || !payload.stations) return map;
+  if (typeof payload.stations !== "object") return map;
+  for (const [name, entry] of Object.entries(payload.stations)) {
+    const list = [];
+    for (const e of (entry && Array.isArray(entry.service) ? entry.service : [])) {
+      const spec = e && SERVICE_TYPES[e.type];
+      const ms = spec ? installMarkMs(e.date) : NaN;
+      if (!Number.isFinite(ms)) continue;
+      list.push({ ms: ms, date: e.date, equipment: spec.label, cols: spec.cols, same: spec.same || [], model: null, service: true });
+    }
+    if (!list.length) continue;
+    list.sort((a, b) => a.ms - b.ms);
+    const key = normName(name);
+    if (key) map.set(key, list);
+  }
+  return map;
+}
+
+function parseInstalls(payload) {
+  const map = new Map();
+  if (!payload || payload.v !== INSTALLS_VERSION || !payload.stations) return map;
+  if (typeof payload.stations !== "object") return map;
+  for (const [name, entry] of Object.entries(payload.stations)) {
+    const history = entry && Array.isArray(entry.history) ? entry.history : [];
+    const list = [];
+    for (const e of history) {
+      if (!e || e.initial || typeof e.equipment !== "string") continue;
+      const ms = installMarkMs(e.date);
+      if (!Number.isFinite(ms)) continue;
+      list.push({
+        ms: ms,
+        date: e.date,
+        equipment: e.equipment,
+        model: typeof e.model === "string" && e.model.trim() ? e.model.trim() : null,
+      });
+    }
+    if (!list.length) continue;
+    list.sort((a, b) => a.ms - b.ms);
+    const key = normName(name);
+    if (key) map.set(key, list);
+  }
+  return map;
+}
+
+function loadInstalls() {
+  if (_installsByStation) return Promise.resolve(true);
+  if (_installsJob) return _installsJob;
+  _installsJob = fetch(INSTALLS_URL, { credentials: "omit", cache: "no-cache" })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((payload) => {
+      _installsByStation = parseInstalls(payload);
+      _servicesByStation = parseServices(payload);
+      return true;
+    })
+    .catch(() => {
+      _installsByStation = new Map();
+      _servicesByStation = new Map();
+      return false;
+    })
+    .then((ok) => {
+      _installsJob = null;
+      return ok;
+    });
+  return _installsJob;
+}
+
+function installsReady() {
+  return _installsByStation !== null;
+}
+
+function installEvents(station, col) {
+  if (!_installsByStation || !station || !col) return [];
+  const key = normName(station);
+  const list = (_installsByStation.get(key) || []).filter((e) => {
+    const cols = INSTALL_EQUIPMENT_COLS[e.equipment];
+    return !!cols && cols.indexOf(col) >= 0;
+  });
+  if (!_servicesByStation) return list;
+  const installed = new Set((_installsByStation.get(key) || []).map((e) => e.ms + "|" + e.equipment));
+  const services = (_servicesByStation.get(key) || []).filter((e) => {
+    if (e.cols.indexOf(col) < 0) return false;
+    return !e.same.some((name) => installed.has(e.ms + "|" + name));
+  });
+  if (!services.length) return list;
+  return list.concat(services).sort((a, b) => a.ms - b.ms);
+}
+
+function installValueAt(t, y, ms) {
+  if (!t || !y || !t.length || t.length !== y.length) return null;
+  let lo = 0;
+  let hi = t.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (t[mid] < ms) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let d = 0; d <= INSTALL_VALUE_REACH; d++) {
+    for (const k of d ? [lo - d, lo + d] : [lo]) {
+      if (k < 0 || k >= y.length) continue;
+      const raw = y[k];
+      const v = raw === null || raw === undefined ? NaN : Number(raw);
+      if (Number.isFinite(v)) return v;
+    }
+  }
+  return null;
+}
+
+function installText(e) {
+  if (e.service) return `${e.equipment} ${e.date}`;
+  const what = e.model ? `${e.equipment}: ${e.model}` : e.equipment;
+  return `${what} installed ${e.date}`;
+}
+
+function installLine(x, xref, yref, color) {
+  return {
+    type: "line",
+    name: INSTALL_SHAPE,
+    xref: xref,
+    yref: yref + " domain",
+    x0: x,
+    x1: x,
+    y0: 0,
+    y1: 1,
+    line: { color: color || INSTALL_COLOR, width: INSTALL_LINE_WIDTH, dash: "dot" },
+    layer: "below",
+  };
+}
+
+function installMarks(events, opts) {
+  const o = opts || {};
+  const lo = Number(o.lo);
+  const hi = Number(o.hi);
+  if (!events || !events.length || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  const byMs = new Map();
+  for (const e of events) {
+    if (e.ms < lo || e.ms > hi) continue;
+    if (!byMs.has(e.ms)) byMs.set(e.ms, []);
+    byMs.get(e.ms).push(e);
+  }
+  if (!byMs.size) return null;
+  const baseColor = o.color || INSTALL_COLOR;
+  const shapes = [];
+  const lines = [];
+  const x = [];
+  const y = [];
+  const text = [];
+  for (const ms of Array.from(byMs.keys()).sort((a, b) => a - b)) {
+    const stamp = isoStamp(ms);
+    const lineColor = !o.color && byMs.get(ms).every((e) => e.service) ? SERVICE_COLOR : baseColor;
+    lines.push(stamp);
+    shapes.push(installLine(stamp, o.xref, o.yref, lineColor));
+    const v = installValueAt(o.t, o.y, ms);
+    if (v === null) continue;
+    x.push(stamp);
+    y.push(v);
+    text.push(Array.from(new Set(byMs.get(ms).map(installText))).join("<br>"));
+  }
+  const trace = {
+    type: "scatter",
+    mode: "markers",
+    name: "Sensor install",
+    x: x,
+    y: y,
+    text: text,
+    xaxis: o.xref,
+    yaxis: o.yref,
+    hovertemplate: "%{text}<extra></extra>",
+    marker: { color: baseColor, size: 3, opacity: 0 },
+    showlegend: false,
+    meta: { install: true, install_color: baseColor, install_x: lines },
+  };
+  return { shapes: shapes, trace: trace };
+}
+
 function candidateNames(station) {
   const out = [station];
   const rows = _config;
@@ -419,7 +655,7 @@ function extractAlerts(fig, station) {
       continue;
     }
 
-    if (tr.mode !== "markers") continue;
+    if (tr.mode !== "markers" || (tr.meta && tr.meta.install)) continue;
     const xs = decodeArray(tr.x) || [];
     const ys = decodeArray(tr.y) || [];
     const text = decodeArray(tr.text) || [];
@@ -767,6 +1003,7 @@ export function warm(opts) {
   primeAlerts(opts);
   warmEngine();
   loadNormals(opts.station);
+  loadInstalls();
   load(opts)
     .then(() => prefetch(opts))
     .catch(() => {});
@@ -1812,6 +2049,7 @@ export async function mount(host, opts) {
 
   primeAlerts(opts);
   loadNormals(opts.station);
+  const installsJob = loadInstalls();
 
   let payload;
   try {
@@ -2199,6 +2437,29 @@ export async function mount(host, opts) {
     );
   };
 
+  const addInstalls = (fig, series, key, yref) => {
+    if (!installsReady() || !key) return;
+    const cols = choiceCols(key);
+    if (cols.length !== 1 || !series[cols[0]]) return;
+    const col = cols[0];
+    let events = installEvents(payload.name, col);
+    if (!events.length && opts.station !== payload.name) {
+      events = installEvents(opts.station, col);
+    }
+    if (!events.length) return;
+    const marks = installMarks(events, {
+      xref: "x",
+      yref: yref,
+      t: series.t,
+      y: series[col],
+      lo: payload.startMs,
+      hi: payload.endMs,
+    });
+    if (!marks) return;
+    fig.layout.shapes = (fig.layout.shapes || []).concat(marks.shapes);
+    if (marks.trace) fig.data.push(marks.trace);
+  };
+
   const drawTime = () => {
     if (!plot.isConnected) return;
     const on = _normalsOn && !!normals;
@@ -2251,6 +2512,10 @@ export async function mount(host, opts) {
         });
         fig.layout.showlegend = true;
       }
+    }
+    if (Array.isArray(fig.data) && fig.layout) {
+      addInstalls(fig, series, primary, "y");
+      if (secondary && fig.layout.yaxis2) addInstalls(fig, series, secondary, "y2");
     }
     const ringIdx = pickIdx;
     if (ringIdx && ringIdx.length && Array.isArray(fig.data) && fig.layout) {
@@ -2622,6 +2887,11 @@ export async function mount(host, opts) {
       return;
     }
     if (_normalsOn && drawn && anySupported(n, [primary, secondary])) draw();
+  });
+
+  installsJob.then(() => {
+    if (!plot.isConnected || !drawn || mode !== VIEW_TIME) return;
+    draw();
   });
 
   normalsBtn.addEventListener("click", () => {
