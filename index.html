@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fire View</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%274%27 fill=%27%23013366%27/%3E%3Cpath d=%27M16 4.5c1.2 4.6 7.5 7.6 7.5 14a7.5 7.5 0 0 1-15 0c0-3.3 1.7-5.5 3.4-7.2.2 2.4 1.3 3.9 2.8 4.6C13.9 11.3 14.8 7.8 16 4.5z%27 fill=%27%23fff%27/%3E%3Cpath d=%27M16 17.5c.6 2 3 3 3 5.2a3 3 0 0 1-6 0c0-1.6 1-2.6 1.6-3.3.4 1 .9 1.4 1.4 1.5-.4-1.3-.4-2.4 0-3.4z%27 fill=%27%23d55e00%27/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://pub-f7822b16eb0e42279d4cbfb96e0709af.r2.dev" crossorigin>
+<link rel="preconnect" href="https://cdn.plot.ly">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@bcgov/bc-sans@2.1.2/css/BC_Sans.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="app.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js" defer></script>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8" defer></script>
+<script src="hover.js" defer></script>
+</head>
+<body>
+
+<nav id="wx-nav">
+  <span class="brand"><span>Fire View</span></span>
+  <div class="controls-wrap">
+    <div class="wx-controls-row sd-row" id="sd-row-fire">
+      <div class="wx-control fv-q">
+        <input id="fv-q" class="wx-select" type="search" placeholder="Fire number or name" autocomplete="off" spellcheck="false" aria-label="Find a fire">
+      </div>
+    </div>
+  </div>
+</nav>
+
+<div id="conn-error"></div>
+
+<div class="main-content">
+  <div class="fv-wrap" id="fv-wrap">
+    <div class="wx-card fv-card" id="fv-host"></div>
+  </div>
+</div>
+
+<div class="al-footer">
+  <span>Sources: BCWS historical fire points and perimeters; CFSDS daily growth and day-of-burning rasters; BCWS weather station archive.</span>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
