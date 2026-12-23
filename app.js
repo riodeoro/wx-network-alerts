@@ -315,53 +315,9 @@ const memCache = new Map();
 
 const memStamp = new Map();
 
-const MEM_CACHE_MAX = 15;
+const MEM_CACHE_MAX = 60;
 
 const MEM_CACHE_TTL_MS = 10 * 60 * 1000;
-
-const MEM_SWEEP_MS = 60 * 1000;
-
-let _memSweep = 0;
-
-function sweepMem() {
-  _memSweep = 0;
-  const now = Date.now();
-  for (const name of Array.from(memCache.keys())) {
-    if (now - (memStamp.get(name) || 0) <= MEM_CACHE_TTL_MS) continue;
-    memCache.delete(name);
-    memStamp.delete(name);
-  }
-  for (const name of Array.from(rawCache.keys())) {
-    if (now - (rawStamp.get(name) || 0) > MEM_CACHE_TTL_MS) rawForget(name);
-  }
-  if (memCache.size || rawCache.size) scheduleMemSweep();
-}
-
-function scheduleMemSweep() {
-  if (!_memSweep) _memSweep = setTimeout(sweepMem, MEM_SWEEP_MS);
-}
-
-const GL_POOL_DRAIN_MS = 5 * 1000;
-
-function keepNothing() {
-  return 0;
-}
-
-function drainGlPool() {
-  const pool = window.__TYPEDARRAY_POOL;
-  if (!pool || typeof pool !== "object") return;
-  for (const key of Object.keys(pool)) {
-    const list = pool[key];
-    if (!Array.isArray(list)) continue;
-    for (const bucket of list) {
-      if (!Array.isArray(bucket)) continue;
-      bucket.length = 0;
-      if (bucket.push !== keepNothing) bucket.push = keepNothing;
-    }
-  }
-}
-
-setInterval(drainGlPool, GL_POOL_DRAIN_MS);
 
 function memFresh(filename) {
   if (!memCache.has(filename)) return false;
@@ -380,7 +336,6 @@ function memPut(filename, data) {
     memCache.delete(oldest);
     memStamp.delete(oldest);
   }
-  scheduleMemSweep();
 }
 
 const rawCache = new Map();
@@ -453,7 +408,6 @@ function unpackBundle(bundle) {
   delete bundle._wx_templates;
   delete bundle._wx_arrays;
   const axes = new Map();
-  const seen = new Map();
   for (const key of Object.keys(bundle)) {
     const fig = bundle[key];
     if (!fig || typeof fig !== "object" || !Array.isArray(fig.data)) continue;
@@ -487,48 +441,8 @@ function unpackBundle(bundle) {
         }
       }
     }
-    inflateArrays(fig, seen);
   }
   return bundle;
-}
-
-function bdataArray(v) {
-  if (typeof v.bdata !== "string" || typeof v.dtype !== "string") return null;
-  if (v.shape !== undefined && String(v.shape).indexOf(",") >= 0) return null;
-  const Ctor = TYPED_ARRAY_CTORS[v.dtype];
-  if (!Ctor) return null;
-  try {
-    const bin = atob(v.bdata);
-    if (bin.length % Ctor.BYTES_PER_ELEMENT !== 0) return null;
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new Ctor(bytes.buffer);
-  } catch (e) {
-    return null;
-  }
-}
-
-function inflateArrays(node, seen) {
-  if (Array.isArray(node)) {
-    const first = node.find((x) => x !== null && x !== undefined);
-    if (first === undefined || typeof first !== "object") return;
-  }
-  for (const k of Object.keys(node)) {
-    const v = node[k];
-    if (!v || typeof v !== "object" || ArrayBuffer.isView(v)) continue;
-    if (seen.has(v)) {
-      node[k] = seen.get(v);
-      continue;
-    }
-    const typed = Array.isArray(v) ? null : bdataArray(v);
-    if (typed) {
-      seen.set(v, typed);
-      node[k] = typed;
-      continue;
-    }
-    seen.set(v, v);
-    inflateArrays(v, seen);
-  }
 }
 
 const inflight = new Map();
@@ -543,7 +457,6 @@ function fetchBody(filename) {
   rawCache.set(filename, job);
   rawStamp.set(filename, Date.now());
   while (rawCache.size > RAW_CACHE_MAX) rawForget(rawCache.keys().next().value);
-  scheduleMemSweep();
   job.catch(() => {
     if (rawCache.get(filename) === job) rawForget(filename);
   });
@@ -689,7 +602,6 @@ const TYPED_ARRAY_CTORS = {
 
 function decodeArray(v) {
   if (Array.isArray(v)) return v;
-  if (ArrayBuffer.isView(v)) return Array.from(v);
   if (!v || typeof v !== "object") return null;
   if (typeof v.bdata !== "string" || typeof v.dtype !== "string") return null;
   if (v.shape !== undefined && String(v.shape).indexOf(",") >= 0) return null;
@@ -743,7 +655,7 @@ function pointArray(v, n) {
     return v.length === n ? { arr: v } : { abort: true };
   }
   if (typeof v === "object") {
-    if (typeof v.bdata !== "string" && !ArrayBuffer.isView(v)) return { skip: true };
+    if (typeof v.bdata !== "string") return { skip: true };
     const arr = decodeArray(v);
     if (!arr || arr.length !== n) return { abort: true };
     return { arr: arr };
@@ -879,7 +791,7 @@ function focusCategories(data, layout) {
 
 function subsetValue(v, keep, n) {
   if (Array.isArray(v)) return v.length === n ? v.filter((_x, i) => keep[i]) : v;
-  if (v && typeof v === "object" && (typeof v.bdata === "string" || ArrayBuffer.isView(v))) {
+  if (v && typeof v === "object" && typeof v.bdata === "string") {
     const arr = decodeArray(v);
     return arr && arr.length === n ? Array.from(arr).filter((_x, i) => keep[i]) : v;
   }
@@ -3268,6 +3180,54 @@ function drainMounts() {
     return;
   }
   scheduleMountPoll();
+  scheduleMountAhead();
+}
+
+const MOUNT_AHEAD_TIMEOUT_MS = 1000;
+
+let _mountAhead = false;
+
+function aheadMountIndex() {
+  const h = window.innerHeight || 0;
+  let best = -1;
+  let bestGap = Infinity;
+  for (let i = 0; i < _mountQueue.length; i++) {
+    const job = _mountQueue[i];
+    if (!job.node.isConnected || mountRank(job) !== 0 || !job.node.clientWidth) continue;
+    const r = job.node.getBoundingClientRect();
+    if (!r.width && !r.height) continue;
+    const gap = r.top > h ? r.top - h : r.bottom < 0 ? -r.bottom : 0;
+    if (gap < bestGap) {
+      bestGap = gap;
+      best = i;
+    }
+  }
+  return best;
+}
+
+function scheduleMountAhead() {
+  if (_mountAhead || _stalePane || !activeMountsPending()) return;
+  _mountAhead = true;
+  const run = () => {
+    _mountAhead = false;
+    if (_stalePane || inputPending() || mountsHeld()) {
+      scheduleMountAhead();
+      return;
+    }
+    if (nextMountIndex() >= 0) {
+      kickMounts();
+      return;
+    }
+    const idx = aheadMountIndex();
+    if (idx < 0) return;
+    runMount(idx);
+    scheduleMountAhead();
+  };
+  if (typeof requestIdleCallback === "function") {
+    requestIdleCallback(run, { timeout: MOUNT_AHEAD_TIMEOUT_MS });
+  } else {
+    setTimeout(run, MOUNT_IDLE_MS);
+  }
 }
 
 function scheduleMountPoll() {
@@ -4368,7 +4328,7 @@ function trimGanttTrace(tr, ys, keep, remap) {
     const v = tr[key];
     if (key === "y") {
       out.y = idx.map((i) => remap.get(Number(ys[i])));
-    } else if (v && typeof v === "object" && !Array.isArray(v) && !ArrayBuffer.isView(v) && typeof v.bdata !== "string") {
+    } else if (v && typeof v === "object" && !Array.isArray(v) && typeof v.bdata !== "string") {
       const sub = {};
       for (const sk of Object.keys(v)) sub[sk] = pick(v[sk]);
       out[key] = sub;
@@ -4496,7 +4456,7 @@ function pickPoints(tr, idx, n) {
   const out = {};
   for (const key of Object.keys(tr)) {
     const v = tr[key];
-    if (v && typeof v === "object" && !Array.isArray(v) && !ArrayBuffer.isView(v) && typeof v.bdata !== "string") {
+    if (v && typeof v === "object" && !Array.isArray(v) && typeof v.bdata !== "string") {
       const sub = {};
       for (const sk of Object.keys(v)) sub[sk] = pick(v[sk]);
       out[key] = sub;
@@ -6112,10 +6072,6 @@ const NB_PITCH_MAX = 80;
 
 const NB_TERRAIN_EASE_MS = 700;
 
-const NB_MAP_PIXEL_RATIO = 1;
-
-const NB_MAP_TILE_CACHE = 48;
-
 const NB_SAT_PAINT = {
   "raster-fade-duration": 250,
   "raster-resampling": "linear",
@@ -6753,6 +6709,8 @@ function sharedNeighbourMap() {
 
 const MAP_TILE_CONCURRENCY = 4;
 
+const MAP_TILE_FC_MAX = 1000;
+
 const MAP_TILE_SEEN_MAX = 6000;
 
 const MAP_TILE_MAX_ZOOM = 15;
@@ -6762,6 +6720,8 @@ const _tileSeen = new Set();
 const _tileQueue = [];
 
 let _tileActive = 0;
+
+let _tileWarmKey = null;
 
 function mapTileUrl(z, x, y, tpl) {
   return (tpl || NEIGHBOUR_MAP_DEM_TILES).replace("{z}", z).replace("{x}", x).replace("{y}", y);
@@ -6871,6 +6831,37 @@ function warmStationTiles(name) {
   queueMapTiles(sets.parent.concat(sets.exact), true);
 }
 
+function warmFcTiles() {
+  const map = _sharedNeighbourMap;
+  if (!map || !map.warmable() || !state.fc || !_nbCoords) return;
+  const size = map.gridSize();
+  const key = state.fc + "|" + size.w + "x" + size.h + "|" + (_nbGroups ? 1 : 0) +
+    "|" + (_nbSatOn ? 1 : 0);
+  if (key === _tileWarmKey) return;
+  _tileWarmKey = key;
+  const fc = state.fc;
+  whenFree(() => {
+    if (state.fc !== fc || _tileWarmKey !== key) return;
+    const parents = [];
+    const exact = [];
+    for (const at of mapCandidates()) {
+      const sets = stationTileSets(at.name, size);
+      if (!sets) continue;
+      parents.push(...sets.parent);
+      exact.push(...sets.exact);
+    }
+    const seen = new Set();
+    const all = [];
+    for (const url of parents.concat(exact)) {
+      if (seen.has(url)) continue;
+      seen.add(url);
+      all.push(url);
+      if (all.length >= MAP_TILE_FC_MAX) break;
+    }
+    queueMapTiles(all, false);
+  });
+}
+
 function inActivePane(node) {
   return !!(node && node.closest && node.closest(".tab-pane.active"));
 }
@@ -6973,28 +6964,6 @@ const NB_DIST_PX = 12;
 const NB_FONT_WAIT_MS = 1500;
 
 const NB_DEFAULT_VO = ["left", [1, 0]];
-
-const NB_FADE_MS = 300;
-
-const NB_FADE_PROPS = [
-  ["nb-rain", "circle-opacity"],
-  ["nb-rain", "circle-stroke-opacity"],
-  ["nb-spoke-shade", "line-opacity"],
-  ["nb-spoke", "line-opacity"],
-  ["nb-cand", "circle-opacity"],
-  ["nb-cand", "circle-stroke-opacity"],
-  ["nb-ring", "circle-opacity"],
-  ["nb-halo", "circle-opacity"],
-  ["nb-dot", "circle-opacity"],
-  ["nb-dot", "circle-stroke-opacity"],
-  ["nb-barb", "icon-opacity"],
-  ["nb-star", "icon-opacity"],
-  ["nb-dist", "text-opacity"],
-  ["nb-lab-opt", "text-opacity"],
-  ["nb-lab-opt", "icon-opacity"],
-  ["nb-lab-req", "text-opacity"],
-  ["nb-lab-req", "icon-opacity"],
-];
 
 function nbFontStacks() {
   const raw = cssVar("--wx-font", "\"BC Sans\", \"Noto Sans\", Verdana, Arial, sans-serif");
@@ -7657,59 +7626,6 @@ function neighbourMap() {
   };
 
   const reveal = () => node.classList.remove("wx-nb-map-wait");
-
-  let fadeRaw = null;
-  let fadeToken = 0;
-  let fadeFrame = 0;
-
-  const fadeSet = (map, t) => {
-    NB_FADE_PROPS.forEach(([id, prop], i) => {
-      const raw = fadeRaw[i];
-      const base = raw === undefined ? 1 : raw;
-      const v = t >= 1 ? raw : typeof base === "number" ? base * t : ["*", t, base];
-      try {
-        map.setPaintProperty(id, prop, v);
-      } catch (e) {
-        void e;
-      }
-    });
-  };
-
-  const fadeHide = (map) => {
-    if (!fadeRaw) {
-      fadeRaw = NB_FADE_PROPS.map(([id, prop]) => {
-        try {
-          return map.getPaintProperty(id, prop);
-        } catch (e) {
-          return undefined;
-        }
-      });
-    }
-    fadeToken += 1;
-    const token = fadeToken;
-    if (fadeFrame) {
-      cancelAnimationFrame(fadeFrame);
-      fadeFrame = 0;
-    }
-    fadeSet(map, 0);
-    let started = false;
-    const run = () => {
-      if (started || token !== fadeToken) return;
-      started = true;
-      const t0 = performance.now();
-      const step = () => {
-        fadeFrame = 0;
-        if (token !== fadeToken) return;
-        const t = Math.min(1, (performance.now() - t0) / NB_FADE_MS);
-        fadeSet(map, t);
-        if (t < 1) fadeFrame = requestAnimationFrame(step);
-      };
-      step();
-    };
-    map.once("moveend", run);
-    setTimeout(run, MAP_FC_EASE_MS + 150);
-    return run;
-  };
 
   let resizeTimer = 0;
   window.addEventListener("resize", () => {
@@ -8472,8 +8388,6 @@ function neighbourMap() {
           trackResize: false,
           pitchWithRotate: true,
           localIdeographFontFamily: false,
-          pixelRatio: NB_MAP_PIXEL_RATIO,
-          maxTileCacheSize: NB_MAP_TILE_CACHE,
         });
         syncRotate();
         wireMap(gl);
@@ -8575,6 +8489,7 @@ function neighbourMap() {
     last = { focus: focus, names: names, quiet: !!quiet };
     node.classList.add("show");
     if (slot && slot._wxMapFlat) goFlat();
+    warmFcTiles();
     const { w, h } = size();
     const resized = drawnSize !== w + "x" + h;
     plot.style.width = w + "px";
@@ -8674,7 +8589,6 @@ function neighbourMap() {
       return;
     }
 
-    const fadeRun = fcMoved ? fadeHide(map) : null;
     drawnSize = w + "x" + h;
     drawnFc = state.fc;
     drawn = true;
@@ -8699,10 +8613,7 @@ function neighbourMap() {
       aimView = held ? null : view;
       return;
     }
-    if ((held || nearView(map, view)) && !level) {
-      if (fadeRun) fadeRun();
-      return;
-    }
+    if ((held || nearView(map, view)) && !level) return;
     const dest = held
       ? Object.assign({ duration: NB_TERRAIN_EASE_MS }, level)
       : Object.assign({
@@ -11181,13 +11092,11 @@ function releasePanelState(panel) {
 function purgeDetail(root, cleanup, selector) {
   if (typeof cleanup === "function") {
     try { cleanup(); } catch (e) {}
-    drainGlPool();
     return;
   }
   for (const pd of root.querySelectorAll(selector)) {
     try { Plotly.purge(pd); } catch (e) {}
   }
-  drainGlPool();
 }
 
 function dropOverviewGhost(panel) {
@@ -15960,6 +15869,10 @@ function restoreGridState(saved, pane) {
   if (grid && typeof grid._wxGridRestore === "function") grid._wxGridRestore(saved);
 }
 
+const TAB_PREFETCH_DELAY_MS = 150;
+
+let _tabWarmToken = 0;
+
 let _revealToken = 0;
 
 let $panes = null;
@@ -15996,7 +15909,6 @@ function releaseTree(root) {
       void e;
     }
   }
-  drainGlPool();
 }
 
 function tabShell() {
@@ -16064,7 +15976,6 @@ function resetTabs() {
   _prebuildToken++;
   _prebuildDone.clear();
   tabPanes.clear();
-  _paneLeft = null;
   _staleToken++;
   _stalePane = null;
   if (_sharedNeighbourMap) _sharedNeighbourMap.park();
@@ -16161,7 +16072,6 @@ function holdStalePane() {
   _prebuildToken++;
   _prebuildDone.clear();
   tabPanes.clear();
-  _paneLeft = null;
   _staleToken++;
   if (keep !== _stalePane) {
     keep.classList.remove("active", "wx-leaving");
@@ -16395,6 +16305,12 @@ function tabPayloadFiles(fc, hours, tab) {
   ];
 }
 
+function prefetchTabPayloads(fc, hours, tabs) {
+  for (const tab of tabs) {
+    for (const file of tabPayloadFiles(fc, hours, tab)) warmFile(file);
+  }
+}
+
 const PREBUILD_TABS = [
   "tab-rh", "tab-wind", "tab-temp", "tab-rn1", "tab-power", OVERVIEW_TAB, DATA_TAB,
 ];
@@ -16428,8 +16344,6 @@ function prebuildTab(tab, eager) {
     token !== _prebuildToken || state.fc !== fc || state.hours !== hours;
   return fillPane(tab).then((entry) => {
     if (stale() || !entry || !entry.ready || !entry.pane.isConnected) return;
-    trimPanes(tab.id);
-    if (!entry.pane.isConnected) return;
     const draw = () => {
       if (stale() || !entry.pane.isConnected) return;
       const grid = activeGrid(entry.pane);
@@ -16449,10 +16363,11 @@ function prebuildTab(tab, eager) {
 }
 
 function nextPrebuild() {
-  const id = _prebuildFront;
-  _prebuildFront = null;
-  if (id && prebuildable(id)) {
-    return TABS.find((t) => t.id === id) || null;
+  if (_prebuildFront && prebuildable(_prebuildFront)) {
+    return TABS.find((t) => t.id === _prebuildFront) || null;
+  }
+  for (const id of PREBUILD_TABS) {
+    if (prebuildable(id)) return TABS.find((t) => t.id === id) || null;
   }
   return null;
 }
@@ -16483,37 +16398,26 @@ function prebuildPanes() {
   step();
 }
 
-let _paneLeft = null;
-
-function dropPane(id, entry) {
-  if (tabPanes.get(id) === entry) tabPanes.delete(id);
-  _prebuildDone.delete(id);
-  const pane = entry && entry.pane;
-  if (!pane) return;
-  pane._wxParkToken = (pane._wxParkToken || 0) + 1;
-  for (let i = _mountQueue.length - 1; i >= 0; i--) {
-    if (pane.contains(_mountQueue[i].node)) _mountQueue.splice(i, 1);
-  }
-  releaseTree(pane);
-  if (pane.parentNode) pane.parentNode.removeChild(pane);
-}
-
-function trimPanes(extra) {
-  const keep = new Set([state.activeTab]);
-  if (_paneLeft) keep.add(_paneLeft);
-  if (extra) keep.add(extra);
-  for (const [id, entry] of Array.from(tabPanes)) {
-    if (keep.has(id)) continue;
-    if (entry && entry.pane && entry.pane.classList.contains("active")) continue;
-    dropPane(id, entry);
-  }
-}
-
 function prebuildHovered(tabId) {
   if (isMobile() || !state.fc || tabId === state.activeTab) return;
   if (PREBUILD_TABS.indexOf(tabId) < 0) return;
   _prebuildFront = tabId;
   prebuildPanes();
+}
+
+function warmTabPayloads() {
+  const fc = state.fc;
+  const hours = state.hours;
+  if (!fc) return;
+  const token = ++_tabWarmToken;
+  const queue = TABS.filter(
+    (t) => t.id !== OVERVIEW_TAB && t.id !== state.activeTab
+  );
+  if (!queue.length) return;
+  setTimeout(() => {
+    if (token !== _tabWarmToken || state.fc !== fc || state.hours !== hours) return;
+    prefetchTabPayloads(fc, hours, queue);
+  }, TAB_PREFETCH_DELAY_MS);
 }
 
 function markTabButtons(tabId) {
@@ -16917,9 +16821,6 @@ function renderTab(tabId) {
   markTabButtons(tab.id);
 
   const moving = !!current && current !== entry.pane;
-  if (moving && current.dataset.tab && current.dataset.tab !== tab.id) {
-    _paneLeft = current.dataset.tab;
-  }
   const frames = moving ? 1 : 0;
   const cold = moving && !entry.ready;
   if (cold) {
@@ -16945,12 +16846,16 @@ function renderTab(tabId) {
     const picker = entry.pane.querySelector(MAP_STACK_SELECTOR);
     if (picker && typeof picker._wxMapClaim === "function") picker._wxMapClaim();
     if (entry.ready) alignDetail(entry.pane, false);
-    if (state.activeTab === tab.id) trimPanes(null);
     afterFrame(() => {
       if (state.activeTab !== tab.id) return;
       kickMounts();
       kickSeeds();
       scheduleWarm();
+      Promise.resolve(job).then(() => {
+        if (state.activeTab !== tab.id) return;
+        warmTabPayloads();
+        prebuildPanes();
+      });
     });
   });
 
@@ -16982,7 +16887,6 @@ async function runAnalysis() {
     $main.innerHTML = "";
     $panes = null;
     $footer.textContent = "";
-    showLanding();
     return;
   }
   const sameFc = state.fc === fc;
@@ -17498,12 +17402,4 @@ watchNavOffset();
 registerDataWorker();
 window.addEventListener("popstate", applyRoute);
 syncRangeButtons();
-function showLanding() {
-  document.documentElement.classList.remove("wx-routed");
-}
-
-populateDropdown()
-  .then(applyRoute)
-  .then(() => {
-    if (!$fcSelect.value) showLanding();
-  });
+populateDropdown().then(applyRoute);

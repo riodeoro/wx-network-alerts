@@ -19,8 +19,7 @@ import {
   warmReader,
   loadFile,
   expireFiles,
-  openRemote,
-  monthRanges,
+  fileFrom,
   kvMeta,
   columnSet,
   openStation,
@@ -580,7 +579,6 @@ const TYPED_ARRAY_CTORS = {
 
 function decodeArray(v) {
   if (Array.isArray(v)) return v;
-  if (ArrayBuffer.isView(v)) return Array.from(v);
   if (!v || typeof v !== "object") return null;
   if (typeof v.bdata !== "string" || typeof v.dtype !== "string") return null;
   if (v.shape !== undefined && String(v.shape).indexOf(",") >= 0) return null;
@@ -966,8 +964,10 @@ function historyUrl(station) {
 }
 
 async function fetchHistoryFiles(station) {
-  const file = await openRemote(historyUrl(station));
-  if (!file) return null;
+  const url = historyUrl(station);
+  const res = await fetch(url, { credentials: "omit", cache: "no-cache" });
+  if (!res.ok) return null;
+  const file = await fileFrom(await res.arrayBuffer(), url);
   return { file, cols: columnSet(file) };
 }
 
@@ -987,19 +987,7 @@ function historyFiles(station) {
   return p;
 }
 
-function daysMonths(days) {
-  if (!days) return null;
-  const out = new Set();
-  for (let d = 1; d < days.length; d++) {
-    if (!days[d]) continue;
-    let m = 0;
-    while (m < 11 && CUM_DAYS[m + 1] < d) m++;
-    out.add(m + 1);
-  }
-  return out.size && out.size < 12 ? out : null;
-}
-
-async function queryHistory(station, cols, months) {
+async function queryHistory(station, cols) {
   const entry = await historyFiles(station);
   if (!entry || !entry.cols.has("DATE_TIME_PARSED")) return null;
   const plan = [];
@@ -1013,8 +1001,7 @@ async function queryHistory(station, cols, months) {
     have.push(c);
   }
   if (!have.length) return null;
-  const ranges = monthRanges(entry.file, months);
-  const out = await coalescedSeries(entry.file, have, plan, HIST_ROWS_MAX, ranges);
+  const out = await coalescedSeries(entry.file, have, plan, HIST_ROWS_MAX);
   if (!out || !out.n) return null;
   let lo = Infinity;
   let hi = -Infinity;
@@ -1027,15 +1014,11 @@ async function queryHistory(station, cols, months) {
   return out;
 }
 
-function monthsKey(months) {
-  return months ? Array.from(months).sort((a, b) => a - b).join(".") : "all";
-}
-
-function historySeries(station, cols, months) {
-  const key = station + "|" + cols.join(",") + "|" + monthsKey(months);
+function historySeries(station, cols) {
+  const key = station + "|" + cols.join(",");
   const hit = lruGet(_historySeries, key);
   if (hit) return hit;
-  const p = queryHistory(station, cols, months);
+  const p = queryHistory(station, cols);
   p.catch(() => {
     if (_historySeries.get(key) === p) _historySeries.delete(key);
   });
@@ -2673,12 +2656,11 @@ export async function mount(host, opts) {
   const historyFor = (keys, view) => {
     if (!_normalsOn) return null;
     const want = histCols(keys);
-    const months = daysMonths(view.days);
-    const key = want.join(",") + "|" + monthsKey(months);
+    const key = want.join(",");
     if (!hist || hist.key !== key) {
       const mine = { key: key, state: "loading", series: null, pairs: null, pairsKey: "" };
       hist = mine;
-      mine.job = historySeries(payload.name, want, months)
+      mine.job = historySeries(payload.name, want)
         .catch((e) => {
           console.warn("station history failed", e);
           return null;

@@ -274,13 +274,6 @@ body:has(#al-main-content:empty) {
   opacity: 1;
   animation: wx-land-in 0.3s ease-out;
 }
-.wx-routed #al-main-content:empty::before {
-  opacity: 0;
-  animation: none;
-}
-html:has(.tab-panes) {
-  scrollbar-gutter: stable;
-}
 @keyframes wx-land-in {
   from { opacity: 0; }
 }

@@ -9,8 +9,6 @@ import { ALL_SENSOR_COLS, COL_FALLBACK } from "./data.js";
 
 const BUILT_IN_CODECS = new Set(["UNCOMPRESSED", "SNAPPY"]);
 const TIME_TYPES = new Set(["TIMESTAMP_MILLIS", "TIMESTAMP_MICROS", "DATE"]);
-const REMOTE_FOOTER_BYTES = 64 * 1024;
-const MONTHS_KEY = "wx_months";
 const STAMP_RE =
   /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
 
@@ -85,51 +83,6 @@ export async function fileFrom(buf, url) {
     top.set(child.element.name, child.element);
   }
   return { url: url || "", buf, meta, top, size: buf.byteLength };
-}
-
-export async function openRemote(url) {
-  const head = await fetch(url, { method: "HEAD", credentials: "omit", cache: "no-cache" });
-  if (!head.ok) return null;
-  const size = Number(head.headers.get("Content-Length"));
-  const lib = await warmReader();
-  const buf = await lib.asyncBufferFromUrl({
-    url,
-    byteLength: Number.isFinite(size) && size > 0 ? size : undefined,
-    requestInit: { credentials: "omit" },
-  });
-  const meta = await lib.parquetMetadataAsync(buf, {
-    parsers: PARSERS,
-    initialFetchSize: REMOTE_FOOTER_BYTES,
-  });
-  const top = new Map();
-  for (const child of lib.parquetSchema(meta).children) {
-    top.set(child.element.name, child.element);
-  }
-  return { url, buf, meta, top, size: buf.byteLength };
-}
-
-export function monthRanges(file, months) {
-  if (!months || !months.size) return null;
-  let list;
-  try {
-    list = JSON.parse(kvMeta(file)[MONTHS_KEY] || "null");
-  } catch (e) {
-    return null;
-  }
-  const groups = file.meta.row_groups || [];
-  if (!Array.isArray(list) || list.length !== groups.length) return null;
-  const out = [];
-  let at = 0;
-  for (let i = 0; i < groups.length; i++) {
-    const n = Number(groups[i].num_rows);
-    if (months.has(Number(list[i]))) {
-      const last = out[out.length - 1];
-      if (last && last[1] === at) last[1] = at + n;
-      else out.push([at, at + n]);
-    }
-    at += n;
-  }
-  return out;
 }
 
 const _files = new Map();
@@ -264,15 +217,8 @@ export function toFloat(v) {
   return Number.isFinite(x) && !Number.isFinite(f) ? NaN : f;
 }
 
-async function readColumns(file, names, ranges) {
-  const total = Number(file.meta.num_rows);
-  const spans = ranges || [[0, total]];
-  const offsets = [];
-  let n = 0;
-  for (const [a, b] of spans) {
-    offsets.push(n);
-    n += b - a;
-  }
+async function readColumns(file, names) {
+  const n = Number(file.meta.num_rows);
   const want = Array.from(new Set(names)).filter((c) => file.top.has(c));
   const out = {};
   if (!want.length || !n) return { n, columns: out };
@@ -280,42 +226,30 @@ async function readColumns(file, names, ranges) {
   const compressors = await compressorsFor(file.meta);
   const chunks = new Map();
   for (const c of want) chunks.set(c, []);
-  await Promise.all(
-    spans.map(([a, b], k) =>
-      lib.parquetRead({
-        file: file.buf,
-        metadata: file.meta,
-        columns: want,
-        rowStart: a,
-        rowEnd: b,
-        compressors,
-        parsers: PARSERS,
-        onChunk: (chunk) => {
-          const list = chunks.get(chunk.columnName);
-          if (list) list.push({ chunk, k });
-        },
-      })
-    )
-  );
+  await lib.parquetRead({
+    file: file.buf,
+    metadata: file.meta,
+    columns: want,
+    compressors,
+    parsers: PARSERS,
+    onChunk: (chunk) => {
+      const list = chunks.get(chunk.columnName);
+      if (list) list.push(chunk);
+    },
+  });
   for (const [c, list] of chunks) {
-    if (
-      list.length === 1 &&
-      spans.length === 1 &&
-      spans[0][0] === 0 &&
-      list[0].chunk.rowStart === 0 &&
-      list[0].chunk.columnData.length === n
-    ) {
-      out[c] = list[0].chunk.columnData;
+    if (list.length === 1 && list[0].rowStart === 0 && list[0].columnData.length === n) {
+      out[c] = list[0].columnData;
       continue;
     }
     const arr = new Array(n);
-    for (const { chunk, k } of list) {
+    for (const chunk of list) {
       const data = chunk.columnData;
-      const [a, b] = spans[k];
-      const base = offsets[k] - a;
-      const from = Math.max(a, chunk.rowStart);
-      const to = Math.min(b, chunk.rowStart + data.length);
-      for (let r = from; r < to; r++) arr[base + r] = data[r - chunk.rowStart];
+      const base = chunk.rowStart;
+      for (let i = 0; i < data.length; i++) {
+        const r = base + i;
+        if (r >= 0 && r < n) arr[r] = data[i];
+      }
     }
     out[c] = arr;
   }
@@ -429,10 +363,10 @@ export async function stationSeries(source, cols, limit, range) {
   return out;
 }
 
-export async function coalescedSeries(file, have, plan, limit, ranges) {
+export async function coalescedSeries(file, have, plan, limit) {
   const names = ["DATE_TIME_PARSED"];
   for (const list of plan) for (const name of list) names.push(name);
-  const read = await readColumns(file, names, ranges);
+  const read = await readColumns(file, names);
   const ts = read.columns.DATE_TIME_PARSED;
   if (!ts) return null;
   const kind = timeKind(file.top.get("DATE_TIME_PARSED"));
